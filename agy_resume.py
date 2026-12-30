@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Interactive, auto-resume (recent closed / by-day), & CLI multi-terminal launcher for agy chats."""
+"""Unified multi-terminal chat resumer for AGY, Codex CLI, and Claude Code."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import argparse
 import ctypes
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
+import glob
 import json
 import msvcrt
 import os
@@ -19,44 +20,104 @@ import sys
 import time
 import urllib.parse
 
-APP_DATA_DIR = os.path.join(os.path.expanduser("~"), ".gemini", "antigravity-cli")
-DEFAULT_DB_PATH = os.path.join(APP_DATA_DIR, "conversation_summaries.db")
-STATE_DIR = os.path.join(
-    os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "agy-resume"
-)
+# Tool identifiers & display labels
+TOOLS = ("agy", "codex", "claude")
+TOOL_CHOICES = ("all", *TOOLS)
+TOOL_TAGS = {"agy": "AGY", "codex": "CODEX", "claude": "CLAUDE"}
+
+# Default local data directories
+HOME_DIR = os.path.expanduser("~")
+AGY_DATA_DIR = os.path.join(HOME_DIR, ".gemini", "antigravity-cli")
+DEFAULT_DB_PATH = os.path.join(AGY_DATA_DIR, "conversation_summaries.db")
+CODEX_DATA_DIR = os.path.join(HOME_DIR, ".codex")
+CLAUDE_DATA_DIR = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(HOME_DIR, ".claude")
+
+STATE_DIR = os.path.join(os.environ.get("LOCALAPPDATA") or HOME_DIR, "agy-resume")
 DEFAULT_STATE_PATH = os.path.join(STATE_DIR, "session_state.json")
 
 LAUNCH_MODES = ("wt-tabs", "wt-windows", "wt-panes", "console-windows")
 LEGACY_MODE_MAP = {"pwsh-windows": "console-windows"}
-DAY_FILTERS = (0, 1, 2, 7)  # 0=all, 1=today, 2=2 days, 7=7 days
+DAY_FILTERS = (0, 1, 2, 7)
 NOISE_TITLES = {"", "/", "(untitled)"}
 
 # Safety constants
-VALID_CONV_ID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+VALID_SESSION_ID_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
 LOCAL_DRIVE_PATH_RE = re.compile(r"^[A-Za-z]:\\")
-MAX_JSON_BYTES = 2 * 1024 * 1024  # 2 MB cap for state/config JSON
+MAX_JSON_BYTES = 2 * 1024 * 1024  # 2 MB cap
 DEFAULT_BATCH_MAX = 10
 
-# Allowlist of valid agy CLI flags (value_taking vs boolean)
-ALLOWED_AGY_VALUE_FLAGS = {
-    "--model",
-    "--mode",
-    "--effort",
-    "--agent",
-    "--project",
-    "--add-dir",
-    "--settings",
-    "--log-file",
+# Per-tool CLI flag allowlists
+TOOL_FLAG_SPECS: dict[str, dict[str, set[str]]] = {
+    "agy": {
+        "value": {
+            "--model",
+            "--mode",
+            "--effort",
+            "--agent",
+            "--project",
+            "--add-dir",
+            "--settings",
+            "--log-file",
+        },
+        "bool": {
+            "--sandbox",
+            "--server",
+            "--no-server",
+            "--remote-control",
+            "--remote-agent",
+            "--dangerously-skip-permissions",
+        },
+        "danger": {"--dangerously-skip-permissions"},
+    },
+    "codex": {
+        "value": {
+            "-m",
+            "--model",
+            "-a",
+            "--ask-for-approval",
+            "-s",
+            "--sandbox",
+            "-p",
+            "--profile",
+            "-C",
+            "--cd",
+            "--add-dir",
+            "--enable",
+            "--disable",
+            "-c",
+            "--config",
+        },
+        "bool": {
+            "--full-auto",
+            "--yolo",
+            "--search",
+            "--dangerously-bypass-approvals-and-sandbox",
+        },
+        "danger": {"--yolo", "--dangerously-bypass-approvals-and-sandbox"},
+    },
+    "claude": {
+        "value": {
+            "--model",
+            "--permission-mode",
+            "--agent",
+            "--add-dir",
+            "--effort",
+            "--fallback-model",
+            "--mcp-config",
+            "--settings",
+        },
+        "bool": {
+            "--fork-session",
+            "--verbose",
+            "--chrome",
+            "--no-chrome",
+            "--dangerously-skip-permissions",
+        },
+        "danger": {"--dangerously-skip-permissions"},
+    },
 }
-ALLOWED_AGY_BOOL_FLAGS = {
-    "--sandbox",
-    "--server",
-    "--no-server",
-    "--remote-control",
-    "--remote-agent",
-    "--dangerously-skip-permissions",
-}
-DANGEROUS_AGY_FLAGS = {"--dangerously-skip-permissions"}
 
 ANSI_RESET = "\x1b[0m"
 ANSI_BOLD = "\x1b[1m"
@@ -73,7 +134,9 @@ ANSI_SHOW_CURSOR = "\x1b[?25h"
 GENERIC_WRITE = 0x40000000
 OPEN_EXISTING = 3
 INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
-LOCK_ERROR_CODES = {32, 33}  # ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION
+LOCK_ERROR_CODES = {32, 33}
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+STILL_ACTIVE = 259
 
 
 @dataclass
@@ -86,8 +149,17 @@ class ChatItem:
     status: str
     step_count: int
     pinned: bool
+    tool: str = "agy"
     is_open: bool = False
     closed_at: str = ""
+
+    @property
+    def uid(self) -> str:
+        return f"{self.tool}:{self.conv_id}"
+
+    @property
+    def tool_tag(self) -> str:
+        return TOOL_TAGS.get(self.tool, self.tool.upper())
 
     @property
     def workspace_label(self) -> str:
@@ -113,7 +185,7 @@ def enable_windows_ansi() -> None:
         return
     try:
         kernel32 = ctypes.windll.kernel32
-        handle = kernel32.GetStdHandle(-11)  # STD_OUTPUT_HANDLE
+        handle = kernel32.GetStdHandle(-11)
         mode = ctypes.c_ulong()
         if kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
             kernel32.SetConsoleMode(handle, mode.value | 0x0004)
@@ -122,43 +194,65 @@ def enable_windows_ansi() -> None:
 
 
 def is_valid_conv_id(conv_id: str) -> bool:
-    return bool(VALID_CONV_ID_RE.fullmatch((conv_id or "").strip()))
+    return bool(VALID_SESSION_ID_RE.fullmatch((conv_id or "").strip()))
+
+
+def strip_extended_win_prefix(path: str) -> str:
+    text = (path or "").strip()
+    if text.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + text[8:]
+    if text.startswith("\\\\?\\"):
+        return text[4:]
+    return text
 
 
 def is_safe_local_dir(path: str) -> bool:
-    if not path or "\x00" in path:
+    cleaned = strip_extended_win_prefix(path)
+    if not cleaned or "\x00" in cleaned:
         return False
-    # Block UNC / network paths (\\server\share) to prevent hangs or NTLM leakage
-    if path.startswith("\\\\") or path.startswith("//"):
+    if cleaned.startswith("\\\\") or cleaned.startswith("//"):
         return False
-    norm = os.path.normpath(path)
+    norm = os.path.normpath(cleaned)
     if os.name == "nt" and not LOCAL_DRIVE_PATH_RE.match(norm):
         return False
     return os.path.isdir(norm)
 
 
+def normalize_local_dir(path: str) -> str:
+    cleaned = strip_extended_win_prefix(path)
+    if is_safe_local_dir(cleaned):
+        return os.path.realpath(os.path.normpath(cleaned))
+    return ""
+
+
 def get_safe_fallback_cwd() -> str:
-    home = os.path.expanduser("~")
-    if is_safe_local_dir(home):
-        return home
+    if is_safe_local_dir(HOME_DIR):
+        return HOME_DIR
     cwd = os.getcwd()
-    return cwd if is_safe_local_dir(cwd) else home
+    return cwd if is_safe_local_dir(cwd) else HOME_DIR
 
 
-def validate_agy_args(raw_args: str | list[str]) -> tuple[list[str], list[str]]:
-    """
-    Validate extra agy CLI flags against an explicit allowlist.
-    Returns (validated_tokens, warnings). Raises ValueError on invalid/unsafe input.
-    """
+def validate_tool_args(tool: str, raw_args: str | list[str]) -> tuple[list[str], list[str]]:
+    """Validate CLI flags for a specific tool (agy/codex/claude) against an explicit allowlist."""
+    spec = TOOL_FLAG_SPECS.get(tool)
+    if not spec:
+        raise ValueError(f"Tool tidak dikenal: {tool}")
+
     if isinstance(raw_args, str):
         text = raw_args.strip()
         if not text:
             return [], []
         if any(ch in text for ch in ("\x00", "\r", "\n", ";", "|", "&", "`")):
-            raise ValueError("Flag AGY mengandung karakter kontrol/shell terlarang (;, |, &, `, newline).")
+            raise ValueError(
+                f"Flag {tool.upper()} mengandung karakter kontrol/shell terlarang (;, |, &, `, newline)."
+            )
         tokens = shlex.split(text)
     else:
         tokens = list(raw_args)
+
+    allowed_val = spec["value"]
+    allowed_bool = spec["bool"]
+    danger = spec["danger"]
 
     validated: list[str] = []
     warnings: list[str] = []
@@ -168,23 +262,22 @@ def validate_agy_args(raw_args: str | list[str]) -> tuple[list[str], list[str]]:
         if any(ch in tok for ch in ("\x00", "\r", "\n", ";")):
             raise ValueError(f"Token flag tidak aman: {tok!r}")
 
-        # Handle --flag=value form
-        if "=" in tok and tok.startswith("--"):
+        if "=" in tok and tok.startswith("-"):
             flag, val = tok.split("=", 1)
-            if flag not in ALLOWED_AGY_VALUE_FLAGS:
-                raise ValueError(f"Flag tidak dikenal/tidak diizinkan: {flag}")
+            if flag not in allowed_val:
+                raise ValueError(f"Flag {tool.upper()} tidak diizinkan: {flag}")
             if not val:
                 raise ValueError(f"Nilai kosong untuk flag: {flag}")
             validated.append(tok)
             i += 1
             continue
 
-        if tok in ALLOWED_AGY_BOOL_FLAGS:
-            if tok in DANGEROUS_AGY_FLAGS:
+        if tok in allowed_bool:
+            if tok in danger:
                 warnings.append(tok)
             validated.append(tok)
             i += 1
-        elif tok in ALLOWED_AGY_VALUE_FLAGS:
+        elif tok in allowed_val:
             if i + 1 >= len(tokens):
                 raise ValueError(f"Flag {tok} membutuhkan nilai.")
             val = tokens[i + 1]
@@ -194,10 +287,14 @@ def validate_agy_args(raw_args: str | list[str]) -> tuple[list[str], list[str]]:
             i += 2
         else:
             raise ValueError(
-                f"Flag tidak dikenal/tidak diizinkan: {tok}. "
-                f"Diizinkan: {', '.join(sorted(ALLOWED_AGY_VALUE_FLAGS | ALLOWED_AGY_BOOL_FLAGS))}"
+                f"Flag {tool.upper()} tidak dikenal/tidak diizinkan: {tok}. "
+                f"Diizinkan: {', '.join(sorted(allowed_val | allowed_bool))}"
             )
     return validated, warnings
+
+
+def validate_agy_args(raw_args: str | list[str]) -> tuple[list[str], list[str]]:
+    return validate_tool_args("agy", raw_args)
 
 
 def is_lock_file_active(lock_path: str) -> bool:
@@ -216,20 +313,102 @@ def is_lock_file_active(lock_path: str) -> bool:
         return False
 
 
+def is_pid_alive(pid: int) -> bool:
+    if pid <= 0 or os.name != "nt":
+        return False
+    try:
+        kernel32 = ctypes.windll.kernel32
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        h = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not h:
+            return False
+        try:
+            code = ctypes.c_ulong()
+            if kernel32.GetExitCodeProcess(h, ctypes.byref(code)):
+                return code.value == STILL_ACTIVE
+            return False
+        finally:
+            kernel32.CloseHandle(h)
+    except Exception:
+        return False
+
+
 def get_presence_dir(db_path: str) -> str:
     return os.path.join(os.path.dirname(os.path.abspath(db_path)), "presence")
 
 
-def is_chat_currently_open(conv_id: str, db_path: str = DEFAULT_DB_PATH) -> bool:
+def get_codex_open_ids(codex_dir: str = CODEX_DATA_DIR) -> set[str]:
+    lock_dir = os.path.join(codex_dir, "thread-writer-locks")
+    open_ids: set[str] = set()
+    if not os.path.isdir(lock_dir):
+        return open_ids
+    try:
+        for name in os.listdir(lock_dir):
+            full = os.path.join(lock_dir, name)
+            if not os.path.isfile(full):
+                continue
+            m = re.search(r"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})", name)
+            if m and is_lock_file_active(full):
+                open_ids.add(m.group(1))
+    except Exception:
+        pass
+    return open_ids
+
+
+def get_claude_open_ids(claude_dir: str = CLAUDE_DATA_DIR) -> set[str]:
+    sess_dir = os.path.join(claude_dir, "sessions")
+    open_ids: set[str] = set()
+    if not os.path.isdir(sess_dir):
+        return open_ids
+    for path in glob.glob(os.path.join(sess_dir, "*.json")):
+        data = safe_read_json(path)
+        if not data:
+            continue
+        sid = str(data.get("sessionId") or data.get("session_id") or "")
+        pid = data.get("pid")
+        if is_valid_conv_id(sid) and isinstance(pid, int) and is_pid_alive(pid):
+            open_ids.add(sid)
+    return open_ids
+
+
+def is_chat_currently_open(
+    conv_id: str,
+    tool: str = "agy",
+    agy_db_path: str = DEFAULT_DB_PATH,
+    codex_dir: str = CODEX_DATA_DIR,
+    claude_dir: str = CLAUDE_DATA_DIR,
+) -> bool:
     if not is_valid_conv_id(conv_id):
         return False
-    return is_lock_file_active(os.path.join(get_presence_dir(db_path), f"{conv_id}.lock"))
+    if tool == "agy":
+        return is_lock_file_active(os.path.join(get_presence_dir(agy_db_path), f"{conv_id}.lock"))
+    if tool == "codex":
+        return conv_id in get_codex_open_ids(codex_dir)
+    if tool == "claude":
+        return conv_id in get_claude_open_ids(claude_dir)
+    return False
 
 
-def parse_timestamp(raw: str) -> datetime:
-    text = (raw or "").strip()
+def parse_timestamp(raw: str | int | float | None) -> datetime:
+    if raw is None:
+        return datetime(1970, 1, 1)
+    if isinstance(raw, (int, float)):
+        ts = float(raw)
+        if ts > 1e12:  # epoch milliseconds
+            ts /= 1000.0
+        if ts <= 0:
+            return datetime(1970, 1, 1)
+        try:
+            return datetime.fromtimestamp(ts)
+        except (OSError, OverflowError, ValueError):
+            return datetime(1970, 1, 1)
+
+    text = str(raw).strip()
     if not text:
         return datetime(1970, 1, 1)
+    if text.isdigit():
+        return parse_timestamp(int(text))
+
     text = text.replace(" ", "T")
     text = re.sub(r"\.(\d{6})\d+", r".\1", text)
     if text.endswith("Z"):
@@ -261,24 +440,45 @@ def parse_workspace_uri(raw_uris: str) -> str:
         if not isinstance(uri, str) or not uri.startswith("file://"):
             continue
         parsed = urllib.parse.urlparse(uri)
-        # Reject remote host in file://host/share
         if parsed.netloc and parsed.netloc.lower() not in ("", "localhost"):
             continue
         path = urllib.parse.unquote(parsed.path)
         path = re.sub(r"^/([A-Za-z]:)", r"\1", path)
-        path = os.path.normpath(path)
-        if is_safe_local_dir(path):
-            return os.path.realpath(path)
+        norm = normalize_local_dir(path)
+        if norm:
+            return norm
     return ""
 
 
-def normalize_title(title: str, preview: str) -> str:
-    text = (title or "").strip() or (preview or "").strip() or "(untitled)"
-    text = re.sub(r"[\x00-\x1f\x7f]+", " ", text)
-    return re.sub(r"\s+", " ", text).strip() or "(untitled)"
+def normalize_title(*candidates: str | None) -> str:
+    for cand in candidates:
+        text = (cand or "").strip()
+        if not text:
+            continue
+        text = re.sub(r"[\x00-\x1f\x7f]+", " ", text)
+        text = re.sub(r"\s+", " ", text).strip()
+        if text:
+            return text
+    return "(untitled)"
 
 
-def load_chats_from_db(
+def safe_read_json(path: str) -> dict | None:
+    if not os.path.isfile(path):
+        return None
+    try:
+        if os.path.getsize(path) > MAX_JSON_BYTES:
+            return None
+        with open(path, "r", encoding="utf-8-sig") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+# ----------------------------- AGY Loader -----------------------------
+
+
+def load_agy_chats_from_db(
     db_path: str, include_subagents: bool, include_ide: bool
 ) -> list[ChatItem]:
     uri = f"file:{db_path}?mode=ro"
@@ -317,6 +517,7 @@ def load_chats_from_db(
                     status=status,
                     step_count=int(steps or 0),
                     pinned=bool(pinned),
+                    tool="agy",
                     is_open=is_lock_file_active(lock_path),
                 )
             )
@@ -325,7 +526,7 @@ def load_chats_from_db(
         conn.close()
 
 
-def load_chats_from_cli(agy_exe: str, db_path: str) -> list[ChatItem]:
+def load_agy_chats_from_cli(agy_exe: str, db_path: str) -> list[ChatItem]:
     run_kwargs: dict[str, object] = {}
     if os.name == "nt":
         run_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
@@ -358,13 +559,14 @@ def load_chats_from_cli(agy_exe: str, db_path: str) -> list[ChatItem]:
         items.append(
             ChatItem(
                 conv_id=conv_id,
-                title=normalize_title(title, ""),
+                title=normalize_title(title),
                 modified_dt=dt,
                 modified_str=mod_str,
                 workspace="",
                 status="RUN" if is_open else "idle",
                 step_count=0,
                 pinned=False,
+                tool="agy",
                 is_open=is_open,
             )
         )
@@ -372,48 +574,497 @@ def load_chats_from_cli(agy_exe: str, db_path: str) -> list[ChatItem]:
     return items
 
 
-def load_chats(
-    agy_exe: str,
+def load_agy_chats(
+    agy_exe: str | None,
     db_path: str,
     include_subagents: bool,
     include_ide: bool,
 ) -> tuple[list[ChatItem], str]:
     if os.path.isfile(db_path):
         try:
-            return (
-                load_chats_from_db(db_path, include_subagents, include_ide),
-                "sqlite",
-            )
+            return load_agy_chats_from_db(db_path, include_subagents, include_ide), "agy:sqlite"
         except Exception:
             pass
-    return load_chats_from_cli(agy_exe, db_path), "cli"
+    if agy_exe:
+        try:
+            return load_agy_chats_from_cli(agy_exe, db_path), "agy:cli"
+        except Exception:
+            pass
+    return [], ""
 
 
-def safe_read_json(path: str) -> dict | None:
-    if not os.path.isfile(path):
+# ----------------------------- Codex Loader -----------------------------
+
+
+def find_latest_codex_state_db(codex_dir: str) -> str | None:
+    if not os.path.isdir(codex_dir):
         return None
+    candidates = []
+    for path in glob.glob(os.path.join(codex_dir, "state_*.sqlite")):
+        m = re.search(r"state_(\d+)\.sqlite$", os.path.basename(path))
+        ver = int(m.group(1)) if m else 0
+        candidates.append((ver, os.path.getmtime(path), path))
+    if not candidates:
+        return None
+    candidates.sort(reverse=True)
+    return candidates[0][2]
+
+
+def load_codex_chats_from_db(db_path: str, codex_dir: str, include_archived: bool = False) -> list[ChatItem]:
+    uri = f"file:{db_path}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+    open_ids = get_codex_open_ids(codex_dir)
     try:
-        if os.path.getsize(path) > MAX_JSON_BYTES:
-            return None
-        with open(path, "r", encoding="utf-8-sig") as f:
-            data = json.load(f)
-        return data if isinstance(data, dict) else None
-    except Exception:
+        conn.execute("PRAGMA query_only = ON")
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(threads)")}
+        if not {"id", "cwd", "updated_at"}.issubset(cols):
+            return []
+
+        name_col = "name" if "name" in cols else "''"
+        title_col = "title" if "title" in cols else "''"
+        first_col = "first_user_message" if "first_user_message" in cols else "''"
+        preview_col = "preview" if "preview" in cols else "''"
+        recency_col = "recency_at" if "recency_at" in cols else "0"
+        pinned_col = "is_pinned" if "is_pinned" in cols else "0"
+        archived_where = "WHERE COALESCE(archived, 0) = 0" if ("archived" in cols and not include_archived) else ""
+
+        sql = f"""
+            SELECT id, {name_col}, {title_col}, {first_col}, {preview_col},
+                   cwd, updated_at, {recency_col}, {pinned_col}
+            FROM threads
+            {archived_where}
+            ORDER BY COALESCE(NULLIF({recency_col}, 0), updated_at) DESC
+        """
+        items: list[ChatItem] = []
+        for row in conn.execute(sql):
+            tid, name, title, first_msg, preview, cwd, updated_at, recency_at, pinned = row
+            if not is_valid_conv_id(str(tid)):
+                continue
+            ts = recency_at if (recency_at and int(recency_at) > 0) else updated_at
+            dt = parse_timestamp(ts)
+            items.append(
+                ChatItem(
+                    conv_id=str(tid),
+                    title=normalize_title(name, title, first_msg, preview),
+                    modified_dt=dt,
+                    modified_str=dt.strftime("%Y-%m-%d %H:%M"),
+                    workspace=normalize_local_dir(str(cwd or "")),
+                    status="RUN" if str(tid) in open_ids else "idle",
+                    step_count=0,
+                    pinned=bool(pinned),
+                    tool="codex",
+                    is_open=str(tid) in open_ids,
+                )
+            )
+        return items
+    finally:
+        conn.close()
+
+
+def load_codex_chats_from_files(codex_dir: str) -> list[ChatItem]:
+    if not os.path.isdir(codex_dir):
+        return []
+    open_ids = get_codex_open_ids(codex_dir)
+
+    index_names: dict[str, tuple[str, str]] = {}
+    idx_path = os.path.join(codex_dir, "session_index.jsonl")
+    if os.path.isfile(idx_path):
+        try:
+            with open(idx_path, "r", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    try:
+                        obj = json.loads(line)
+                    except Exception:
+                        continue
+                    sid = str(obj.get("id", ""))
+                    if is_valid_conv_id(sid):
+                        index_names[sid] = (str(obj.get("thread_name", "")), str(obj.get("updated_at", "")))
+        except Exception:
+            pass
+
+    history_titles: dict[str, str] = {}
+    hist_path = os.path.join(codex_dir, "history.jsonl")
+    if os.path.isfile(hist_path):
+        try:
+            with open(hist_path, "r", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    try:
+                        obj = json.loads(line)
+                    except Exception:
+                        continue
+                    sid = str(obj.get("session_id", ""))
+                    txt = str(obj.get("text", "")).strip()
+                    if is_valid_conv_id(sid) and txt and sid not in history_titles:
+                        history_titles[sid] = txt
+        except Exception:
+            pass
+
+    items_by_id: dict[str, ChatItem] = {}
+    sess_root = os.path.join(codex_dir, "sessions")
+    if os.path.isdir(sess_root):
+        for sf in glob.glob(os.path.join(sess_root, "**", "*.jsonl"), recursive=True):
+            try:
+                with open(sf, "r", encoding="utf-8", errors="replace") as f:
+                    first_line = f.readline()
+                meta = json.loads(first_line) if first_line else {}
+                payload = meta.get("payload", {}) if isinstance(meta, dict) else {}
+                sid = str(payload.get("id") or payload.get("session_id") or "")
+                if not is_valid_conv_id(sid):
+                    m = re.search(
+                        r"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})",
+                        os.path.basename(sf),
+                    )
+                    sid = m.group(1) if m else ""
+                if not is_valid_conv_id(sid):
+                    continue
+                idx_name, idx_upd = index_names.get(sid, ("", ""))
+                dt = parse_timestamp(idx_upd) if idx_upd else parse_timestamp(os.path.getmtime(sf))
+                cwd = normalize_local_dir(str(payload.get("cwd", "")))
+                items_by_id[sid] = ChatItem(
+                    conv_id=sid,
+                    title=normalize_title(idx_name, history_titles.get(sid, "")),
+                    modified_dt=dt,
+                    modified_str=dt.strftime("%Y-%m-%d %H:%M"),
+                    workspace=cwd,
+                    status="RUN" if sid in open_ids else "idle",
+                    step_count=0,
+                    pinned=False,
+                    tool="codex",
+                    is_open=sid in open_ids,
+                )
+            except Exception:
+                continue
+
+    items = list(items_by_id.values())
+    items.sort(key=lambda x: x.modified_dt, reverse=True)
+    return items
+
+
+def load_codex_chats(codex_dir: str = CODEX_DATA_DIR) -> tuple[list[ChatItem], str]:
+    db_path = find_latest_codex_state_db(codex_dir)
+    if db_path:
+        try:
+            items = load_codex_chats_from_db(db_path, codex_dir)
+            if items:
+                return items, "codex:sqlite"
+        except Exception:
+            pass
+    items = load_codex_chats_from_files(codex_dir)
+    return items, ("codex:jsonl" if items else "")
+
+
+# ----------------------------- Claude Code Loader -----------------------------
+
+
+def _extract_claude_text(content: object) -> str:
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        parts = []
+        for block in content:
+            if isinstance(block, dict) and block.get("type") == "text":
+                t = str(block.get("text", "")).strip()
+                if t:
+                    parts.append(t)
+        return " ".join(parts).strip()
+    return ""
+
+
+def _is_claude_meta_prompt(text: str) -> bool:
+    t = text.strip()
+    if not t:
+        return True
+    prefixes = (
+        "<command-name>",
+        "<local-command",
+        "<system-reminder>",
+        "Caveat: The messages below were generated",
+    )
+    return any(t.startswith(p) for p in prefixes)
+
+
+def load_claude_chats(
+    claude_dir: str = CLAUDE_DATA_DIR,
+    include_subagents: bool = False,
+) -> tuple[list[ChatItem], str]:
+    if not os.path.isdir(claude_dir):
+        return [], ""
+
+    open_ids = get_claude_open_ids(claude_dir)
+    items_by_id: dict[str, ChatItem] = {}
+
+    # 1) Read history.jsonl for quick title/project enrichment
+    history_map: dict[str, tuple[str, str, datetime]] = {}
+    hist_path = os.path.join(claude_dir, "history.jsonl")
+    if os.path.isfile(hist_path):
+        try:
+            with open(hist_path, "r", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    try:
+                        obj = json.loads(line)
+                    except Exception:
+                        continue
+                    sid = str(obj.get("sessionId") or obj.get("session_id") or "")
+                    if not is_valid_conv_id(sid):
+                        continue
+                    display = str(obj.get("display", "")).strip()
+                    proj = normalize_local_dir(str(obj.get("project", "")))
+                    dt = parse_timestamp(obj.get("timestamp"))
+                    prev = history_map.get(sid)
+                    if not prev or dt >= prev[2]:
+                        title = display if (display and not _is_claude_meta_prompt(display)) else (prev[0] if prev else "")
+                        history_map[sid] = (title, proj or (prev[1] if prev else ""), dt)
+        except Exception:
+            pass
+
+    projects_dir = os.path.join(claude_dir, "projects")
+    if os.path.isdir(projects_dir):
+        # 2) Read sessions-index.json if present in project folders
+        for idx_file in glob.glob(os.path.join(projects_dir, "*", "sessions-index.json")):
+            data = safe_read_json(idx_file)
+            entries = data.get("entries") if isinstance(data, dict) else None
+            if not isinstance(entries, list):
+                continue
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                if not include_subagents and entry.get("isSidechain"):
+                    continue
+                sid = str(entry.get("sessionId", ""))
+                if not is_valid_conv_id(sid):
+                    continue
+                dt = parse_timestamp(entry.get("modified") or entry.get("fileMtime"))
+                cwd = normalize_local_dir(str(entry.get("projectPath", "")))
+                title = normalize_title(
+                    entry.get("customTitle"),
+                    entry.get("summary"),
+                    entry.get("firstPrompt"),
+                    history_map.get(sid, ("", "", dt))[0],
+                )
+                items_by_id[sid] = ChatItem(
+                    conv_id=sid,
+                    title=title,
+                    modified_dt=dt,
+                    modified_str=dt.strftime("%Y-%m-%d %H:%M"),
+                    workspace=cwd or history_map.get(sid, ("", "", dt))[1],
+                    status="RUN" if sid in open_ids else "idle",
+                    step_count=int(entry.get("messageCount") or 0),
+                    pinned=False,
+                    tool="claude",
+                    is_open=sid in open_ids,
+                )
+
+        # 3) Scan project *.jsonl session transcripts not already indexed
+        for jf in glob.glob(os.path.join(projects_dir, "*", "*.jsonl")):
+            base = os.path.basename(jf)
+            if not include_subagents and base.startswith("agent-"):
+                continue
+            stem = os.path.splitext(base)[0]
+            if not is_valid_conv_id(stem) or stem in items_by_id:
+                continue
+            cwd = ""
+            summary = ""
+            first_user = ""
+            is_sidechain = False
+            try:
+                with open(jf, "r", encoding="utf-8", errors="replace") as f:
+                    for line_no, line in enumerate(f):
+                        if line_no >= 60:
+                            break
+                        try:
+                            obj = json.loads(line)
+                        except Exception:
+                            continue
+                        if not isinstance(obj, dict):
+                            continue
+                        if obj.get("isSidechain"):
+                            is_sidechain = True
+                        if not cwd and obj.get("cwd"):
+                            cwd = normalize_local_dir(str(obj.get("cwd")))
+                        if obj.get("type") == "summary" and obj.get("summary"):
+                            summary = str(obj.get("summary"))
+                        if not first_user and obj.get("type") == "user" and not obj.get("isMeta"):
+                            msg = obj.get("message")
+                            txt = _extract_claude_text(msg.get("content") if isinstance(msg, dict) else msg)
+                            if txt and not _is_claude_meta_prompt(txt):
+                                first_user = txt
+                if is_sidechain and not include_subagents:
+                    continue
+                mtime_dt = parse_timestamp(os.path.getmtime(jf))
+                h_title, h_cwd, _h_dt = history_map.get(stem, ("", "", mtime_dt))
+                items_by_id[stem] = ChatItem(
+                    conv_id=stem,
+                    title=normalize_title(summary, first_user, h_title),
+                    modified_dt=mtime_dt,
+                    modified_str=mtime_dt.strftime("%Y-%m-%d %H:%M"),
+                    workspace=cwd or h_cwd,
+                    status="RUN" if stem in open_ids else "idle",
+                    step_count=0,
+                    pinned=False,
+                    tool="claude",
+                    is_open=stem in open_ids,
+                )
+            except Exception:
+                continue
+
+    # 4) Include any history.jsonl-only sessions
+    for sid, (h_title, h_cwd, h_dt) in history_map.items():
+        if sid not in items_by_id:
+            items_by_id[sid] = ChatItem(
+                conv_id=sid,
+                title=normalize_title(h_title),
+                modified_dt=h_dt,
+                modified_str=h_dt.strftime("%Y-%m-%d %H:%M"),
+                workspace=h_cwd,
+                status="RUN" if sid in open_ids else "idle",
+                step_count=0,
+                pinned=False,
+                tool="claude",
+                is_open=sid in open_ids,
+            )
+
+    items = list(items_by_id.values())
+    items.sort(key=lambda x: x.modified_dt, reverse=True)
+    return items, ("claude:jsonl" if items else "")
+
+
+# ----------------------------- Unified Loader -----------------------------
+
+
+def find_safe_executable(
+    name: str,
+    trusted_paths: list[str],
+    allow_cmd: bool = False,
+) -> str | None:
+    """Resolve executable safely: prefer trusted paths, ignore CWD hijacking."""
+    allowed_exts = (".exe", ".cmd", ".bat") if allow_cmd else (".exe",)
+
+    for path in trusted_paths:
+        if path and os.path.isfile(path) and (os.name != "nt" or path.lower().endswith(allowed_exts)):
+            return os.path.abspath(path)
+
+    cwd_norm = os.path.normcase(os.path.abspath(os.getcwd()))
+    path_env = os.environ.get("PATH", "")
+    safe_dirs = []
+    for entry in path_env.split(os.pathsep):
+        cleaned = entry.strip().strip('"')
+        if not cleaned:
+            continue
+        if os.path.normcase(os.path.abspath(cleaned)) == cwd_norm:
+            continue
+        safe_dirs.append(cleaned)
+
+    found = shutil.which(name, path=os.pathsep.join(safe_dirs)) if safe_dirs else None
+    if found and (os.name != "nt" or found.lower().endswith(allowed_exts)):
+        return os.path.abspath(found)
+    return None
+
+
+def discover_tool_executables() -> dict[str, str | None]:
+    local_app = os.environ.get("LOCALAPPDATA", "")
+    roaming_app = os.environ.get("APPDATA", "")
+    return {
+        "agy": find_safe_executable(
+            "agy",
+            [os.path.join(local_app, "agy", "bin", "agy.exe")],
+            allow_cmd=False,
+        ),
+        "codex": find_safe_executable(
+            "codex",
+            [
+                os.path.join(local_app, "Programs", "OpenAI", "Codex", "bin", "codex.exe"),
+                os.path.join(roaming_app, "npm", "codex.cmd"),
+            ],
+            allow_cmd=True,
+        ),
+        "claude": find_safe_executable(
+            "claude",
+            [
+                os.path.join(HOME_DIR, ".local", "bin", "claude.exe"),
+                os.path.join(local_app, "Programs", "claude", "claude.exe"),
+                os.path.join(roaming_app, "npm", "claude.cmd"),
+            ],
+            allow_cmd=True,
+        ),
+        "wt": find_safe_executable(
+            "wt",
+            [os.path.join(local_app, "Microsoft", "WindowsApps", "wt.exe")],
+            allow_cmd=False,
+        ),
+    }
+
+
+def load_all_chats(
+    tool_filter: str = "all",
+    tool_exes: dict[str, str | None] | None = None,
+    agy_db_path: str = DEFAULT_DB_PATH,
+    codex_dir: str = CODEX_DATA_DIR,
+    claude_dir: str = CLAUDE_DATA_DIR,
+    include_subagents: bool = False,
+    include_ide: bool = False,
+) -> tuple[list[ChatItem], str]:
+    exes = tool_exes or discover_tool_executables()
+    all_items: list[ChatItem] = []
+    sources: list[str] = []
+
+    if tool_filter in ("all", "agy"):
+        items, src = load_agy_chats(exes.get("agy"), agy_db_path, include_subagents, include_ide)
+        all_items.extend(items)
+        if src:
+            sources.append(src)
+
+    if tool_filter in ("all", "codex"):
+        items, src = load_codex_chats(codex_dir)
+        all_items.extend(items)
+        if src:
+            sources.append(src)
+
+    if tool_filter in ("all", "claude"):
+        items, src = load_claude_chats(claude_dir, include_subagents=include_subagents)
+        all_items.extend(items)
+        if src:
+            sources.append(src)
+
+    all_items.sort(key=lambda x: x.modified_dt, reverse=True)
+    return all_items, (", ".join(sources) if sources else "none")
+
+
+# Backwards-compatible helper name
+def load_chats(
+    agy_exe: str | None,
+    db_path: str,
+    include_subagents: bool,
+    include_ide: bool,
+) -> tuple[list[ChatItem], str]:
+    return load_agy_chats(agy_exe, db_path, include_subagents, include_ide)
+
+
+# ----------------------------- Session State -----------------------------
+
+
+def _normalize_state_entry(entry: object) -> dict | None:
+    if not isinstance(entry, dict):
         return None
+    cid = str(entry.get("id", ""))
+    tool = str(entry.get("tool", "agy")).lower()
+    if tool not in TOOLS:
+        tool = "agy"
+    if not is_valid_conv_id(cid):
+        return None
+    out = dict(entry)
+    out["id"] = cid
+    out["tool"] = tool
+    return out
 
 
 def load_session_state(state_path: str) -> dict:
     data = safe_read_json(state_path) or {}
-    last_open = data.get("last_open")
-    recent_closed = data.get("recent_closed")
+    raw_open = data.get("last_open") if isinstance(data.get("last_open"), list) else []
+    raw_closed = data.get("recent_closed") if isinstance(data.get("recent_closed"), list) else []
     return {
         "updated_at": str(data.get("updated_at", "")),
-        "last_open": [e for e in last_open if isinstance(e, dict) and is_valid_conv_id(str(e.get("id", "")))]
-        if isinstance(last_open, list)
-        else [],
-        "recent_closed": [e for e in recent_closed if isinstance(e, dict) and is_valid_conv_id(str(e.get("id", "")))]
-        if isinstance(recent_closed, list)
-        else [],
+        "last_open": [e for e in (_normalize_state_entry(x) for x in raw_open) if e],
+        "recent_closed": [e for e in (_normalize_state_entry(x) for x in raw_closed) if e],
     }
 
 
@@ -430,27 +1081,33 @@ def sync_session_state(
     state_path: str,
     persist: bool = True,
 ) -> tuple[dict, list[dict]]:
-    """Diff live open chats against last snapshot to detect newly closed chats."""
+    """Diff live open chats against last snapshot (per tool) to detect newly closed chats."""
     state = load_session_state(state_path)
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    by_id = {c.conv_id: c for c in all_chats}
+    by_uid = {c.uid: c for c in all_chats}
+    loaded_tools = {c.tool for c in all_chats}
 
     current_open = [c for c in all_chats if c.is_open and not c.is_noise]
-    current_open_ids = {c.conv_id for c in current_open}
+    current_open_uids = {c.uid for c in current_open}
 
     prev_open: list[dict] = state.get("last_open", [])
     existing_closed: list[dict] = state.get("recent_closed", [])
 
     newly_closed: list[dict] = []
+    preserved_other_open: list[dict] = []
     for entry in prev_open:
-        cid = entry.get("id", "")
-        if cid and cid not in current_open_ids:
-            chat = by_id.get(cid)
+        uid = f"{entry['tool']}:{entry['id']}"
+        if entry["tool"] not in loaded_tools and loaded_tools:
+            preserved_other_open.append(entry)
+            continue
+        if uid not in current_open_uids:
+            chat = by_uid.get(uid)
             if chat and chat.is_noise:
                 continue
             newly_closed.append(
                 {
-                    "id": cid,
+                    "tool": entry["tool"],
+                    "id": entry["id"],
                     "title": chat.title if chat else str(entry.get("title", "(untitled)")),
                     "workspace": chat.workspace if chat else str(entry.get("workspace", "")),
                     "closed_at": now_str,
@@ -458,30 +1115,34 @@ def sync_session_state(
             )
 
     merged_closed: list[dict] = []
-    seen_ids: set[str] = set()
+    seen_uids: set[str] = set()
     for entry in [*newly_closed, *existing_closed]:
-        cid = entry.get("id", "")
-        if not cid or cid in current_open_ids or cid in seen_ids:
+        uid = f"{entry['tool']}:{entry['id']}"
+        if uid in current_open_uids or uid in seen_uids:
             continue
-        if cid not in by_id:
+        if entry["tool"] in loaded_tools and uid not in by_uid:
             continue
         merged_closed.append(entry)
-        seen_ids.add(cid)
-        if len(merged_closed) >= 50:
+        seen_uids.add(uid)
+        if len(merged_closed) >= 80:
             break
 
-    closed_map = {e["id"]: e.get("closed_at", "") for e in merged_closed}
+    closed_map = {f"{e['tool']}:{e['id']}": e.get("closed_at", "") for e in merged_closed}
     for c in all_chats:
-        c.closed_at = closed_map.get(c.conv_id, "")
+        c.closed_at = closed_map.get(c.uid, "")
 
     new_last_open = [
-        {
-            "id": c.conv_id,
-            "title": c.title,
-            "workspace": c.workspace,
-            "seen_at": now_str,
-        }
-        for c in current_open
+        *preserved_other_open,
+        *[
+            {
+                "tool": c.tool,
+                "id": c.conv_id,
+                "title": c.title,
+                "workspace": c.workspace,
+                "seen_at": now_str,
+            }
+            for c in current_open
+        ],
     ]
 
     updated_state = {
@@ -497,33 +1158,12 @@ def sync_session_state(
     return updated_state, newly_closed
 
 
-def find_safe_executable(name: str, trusted_paths: list[str]) -> str | None:
-    """Resolve executable safely: prefer trusted absolute paths, ignore CWD hijacking, require .exe on Windows."""
-    for path in trusted_paths:
-        if path and os.path.isfile(path) and (os.name != "nt" or path.lower().endswith(".exe")):
-            return os.path.abspath(path)
-
-    cwd_norm = os.path.normcase(os.path.abspath(os.getcwd()))
-    path_env = os.environ.get("PATH", "")
-    # Search PATH directories explicitly, skipping empty/CWD entries to block CWD planting
-    safe_dirs = []
-    for entry in path_env.split(os.pathsep):
-        cleaned = entry.strip().strip('"')
-        if not cleaned:
-            continue
-        if os.path.normcase(os.path.abspath(cleaned)) == cwd_norm:
-            continue
-        safe_dirs.append(cleaned)
-
-    found = shutil.which(name, path=os.pathsep.join(safe_dirs)) if safe_dirs else None
-    if found and (os.name != "nt" or found.lower().endswith(".exe")):
-        return os.path.abspath(found)
-    return None
+# ----------------------------- Launcher -----------------------------
 
 
 def sanitize_tab_title(text: str, max_len: int = 34) -> str:
     cleaned = re.sub(r'[;"\r\n\t\x00-\x1f]+', " ", text).strip()
-    cleaned = re.sub(r"\s+", " ", cleaned) or "agy-chat"
+    cleaned = re.sub(r"\s+", " ", cleaned) or "chat"
     if len(cleaned) > max_len:
         return cleaned[: max_len - 3].rstrip() + "..."
     return cleaned
@@ -533,59 +1173,83 @@ def normalize_mode(mode: str) -> str:
     return LEGACY_MODE_MAP.get(mode, mode)
 
 
+def build_tool_resume_cmd(tool: str, exe_path: str, conv_id: str, extra_args: list[str]) -> list[str]:
+    if tool == "codex":
+        base = [exe_path, "resume", *extra_args, conv_id]
+    else:
+        # Both AGY and Claude Code use --resume <id>
+        base = [exe_path, "--resume", conv_id, *extra_args]
+    if os.name == "nt" and exe_path.lower().endswith((".cmd", ".bat")):
+        return ["cmd.exe", "/c", *base]
+    return base
+
+
 def launch_chats(
     chats: list[ChatItem],
     mode: str,
-    agy_exe: str,
-    wt_exe: str | None,
-    extra_args: list[str],
-    stagger_ms: int,
-    dry_run: bool,
+    tool_exes: dict[str, str | None],
+    tool_extra_args: dict[str, list[str]] | None = None,
+    stagger_ms: int = 350,
+    dry_run: bool = False,
     include_open: bool = False,
-    db_path: str = DEFAULT_DB_PATH,
-) -> tuple[int, list[ChatItem], list[ChatItem]]:
+    agy_db_path: str = DEFAULT_DB_PATH,
+    codex_dir: str = CODEX_DATA_DIR,
+    claude_dir: str = CLAUDE_DATA_DIR,
+) -> tuple[int, list[ChatItem], list[ChatItem], list[str]]:
     """
-    Safely launch agy --resume directly (NO PowerShell, NO -EncodedCommand).
-    Re-checks live lock state before launch to prevent duplicate active terminals.
-    Returns (exit_code, launched_chats, skipped_open_chats).
+    Launch selected AGY / Codex / Claude Code chats directly (NO PowerShell, NO -EncodedCommand).
+    Returns (exit_code, launched_chats, skipped_open_chats, missing_tool_errors).
     """
     mode = normalize_mode(mode)
+    extra_map = tool_extra_args or {}
     if not chats:
         print("Tidak ada chat yang dipilih.")
-        return 1, [], []
+        return 1, [], [], []
 
-    # Validate IDs, deduplicate, and re-verify live lock state right before launch
     valid_chats: list[ChatItem] = []
     skipped_open: list[ChatItem] = []
-    seen_ids: set[str] = set()
+    missing_tools: list[str] = []
+    seen_uids: set[str] = set()
+
     for chat in chats:
-        if chat.conv_id in seen_ids or not is_valid_conv_id(chat.conv_id):
+        if chat.uid in seen_uids or not is_valid_conv_id(chat.conv_id):
             continue
-        seen_ids.add(chat.conv_id)
-        if not include_open and is_chat_currently_open(chat.conv_id, db_path):
+        seen_uids.add(chat.uid)
+        if not tool_exes.get(chat.tool):
+            if chat.tool not in missing_tools:
+                missing_tools.append(chat.tool)
+            continue
+        if not include_open and is_chat_currently_open(
+            chat.conv_id, chat.tool, agy_db_path, codex_dir, claude_dir
+        ):
             skipped_open.append(chat)
             continue
         valid_chats.append(chat)
 
+    if missing_tools:
+        print(f"Peringatan: CLI belum terpasang untuk tool: {', '.join(t.upper() for t in missing_tools)}")
     if skipped_open:
         print(f"Info: {len(skipped_open)} chat dilewati karena terdeteksi sedang OPEN di terminal lain.")
 
     if not valid_chats:
-        print("Tidak ada chat tersisa untuk diluncurkan (semua sudah OPEN atau tidak valid).")
-        return 1, [], skipped_open
+        print("Tidak ada chat tersisa untuk diluncurkan.")
+        return 1, [], skipped_open, missing_tools
 
+    wt_exe = tool_exes.get("wt")
     if mode.startswith("wt-") and not wt_exe:
         print("wt.exe tidak ditemukan, otomatis beralih ke mode console-windows.")
         mode = "console-windows"
 
     fallback_cwd = get_safe_fallback_cwd()
-    win_name = f"agy-resume-{os.getpid()}-{int(time.time())}"
+    win_name = f"ai-resume-{os.getpid()}-{int(time.time())}"
     launch_plan: list[tuple[ChatItem, str, list[str], float]] = []
 
     for idx, chat in enumerate(valid_chats):
         cwd = chat.workspace if is_safe_local_dir(chat.workspace) else fallback_cwd
-        title = sanitize_tab_title(chat.title)
-        agy_cmd = [agy_exe, "--resume", chat.conv_id, *extra_args]
+        title = sanitize_tab_title(f"[{chat.tool_tag}] {chat.title}")
+        exe_path = tool_exes[chat.tool]
+        assert exe_path is not None
+        cmd = build_tool_resume_cmd(chat.tool, exe_path, chat.conv_id, extra_map.get(chat.tool, []))
 
         if mode == "wt-tabs":
             argv = [
@@ -598,9 +1262,8 @@ def launch_chats(
                 "--suppressApplicationTitle",
                 "-d",
                 cwd,
-                *agy_cmd,
+                *cmd,
             ]
-            # Wait slightly longer after the first tab so WT registers the named window cleanly
             delay_s = (max(550, stagger_ms) / 1000.0) if idx == 1 else (stagger_ms / 1000.0 if idx > 1 else 0.0)
         elif mode == "wt-panes":
             if idx == 0:
@@ -614,7 +1277,7 @@ def launch_chats(
                     "--suppressApplicationTitle",
                     "-d",
                     cwd,
-                    *agy_cmd,
+                    *cmd,
                 ]
                 delay_s = 0.0
             else:
@@ -630,7 +1293,7 @@ def launch_chats(
                     "--suppressApplicationTitle",
                     "-d",
                     cwd,
-                    *agy_cmd,
+                    *cmd,
                 ]
                 delay_s = (max(550, stagger_ms) / 1000.0) if idx == 1 else (stagger_ms / 1000.0)
         elif mode == "wt-windows":
@@ -644,11 +1307,11 @@ def launch_chats(
                 "--suppressApplicationTitle",
                 "-d",
                 cwd,
-                *agy_cmd,
+                *cmd,
             ]
             delay_s = stagger_ms / 1000.0 if idx > 0 else 0.0
-        else:  # console-windows (direct agy.exe console, zero PowerShell)
-            argv = agy_cmd
+        else:  # console-windows
+            argv = cmd
             delay_s = stagger_ms / 1000.0 if idx > 0 else 0.0
 
         launch_plan.append((chat, cwd, argv, delay_s))
@@ -656,8 +1319,8 @@ def launch_chats(
     if dry_run:
         print(f"[DRY-RUN] Mode: {mode} | Total chat: {len(valid_chats)} | Skipped OPEN: {len(skipped_open)}")
         for idx, (chat, cwd, argv, delay_s) in enumerate(launch_plan, 1):
-            print(f"[{idx}] (delay={delay_s:.2f}s | cwd={cwd}) {subprocess.list2cmdline(argv)}")
-        return 0, valid_chats, skipped_open
+            print(f"[{idx}] [{chat.tool_tag}] (delay={delay_s:.2f}s | cwd={cwd}) {subprocess.list2cmdline(argv)}")
+        return 0, valid_chats, skipped_open, missing_tools
 
     for chat, cwd, argv, delay_s in launch_plan:
         if delay_s > 0:
@@ -669,8 +1332,11 @@ def launch_chats(
 
     print(f"Berhasil menjalankan {len(valid_chats)} terminal (mode: {mode}):")
     for idx, (chat, cwd, _argv, _delay) in enumerate(launch_plan, 1):
-        print(f"  {idx}. [{chat.modified_str}] {chat.title[:68]} ({chat.conv_id[:8]}) -> {cwd}")
-    return 0, valid_chats, skipped_open
+        print(f"  {idx}. [{chat.tool_tag}] [{chat.modified_str}] {chat.title[:64]} ({chat.conv_id[:8]}) -> {cwd}")
+    return 0, valid_chats, skipped_open, missing_tools
+
+
+# ----------------------------- Filtering & Auto-Resume -----------------------------
 
 
 def truncate_text(text: str, max_len: int) -> str:
@@ -688,12 +1354,15 @@ def filter_chats(
     days: int = 0,
     exact_date: date | None = None,
     hide_open: bool = False,
+    tool: str = "all",
 ) -> list[ChatItem]:
     q = query.strip().lower()
     today = date.today()
     min_date = today - timedelta(days=days - 1) if days > 0 else None
     result = []
     for c in chats:
+        if tool != "all" and c.tool != tool:
+            continue
         if hide_noise and c.is_noise:
             continue
         if hide_open and c.is_open:
@@ -704,7 +1373,7 @@ def filter_chats(
         if min_date is not None and c_date < min_date:
             continue
         if q:
-            hay = f"{c.title} {c.workspace} {c.conv_id} {c.modified_str}".lower()
+            hay = f"{c.tool} {c.tool_tag} {c.title} {c.workspace} {c.conv_id} {c.modified_str}".lower()
             if q not in hay:
                 continue
         result.append(c)
@@ -719,31 +1388,28 @@ def select_auto_resume_chats(
     include_open: bool,
     days_fallback: int,
     max_count: int,
+    tool: str = "all",
 ) -> tuple[list[ChatItem], str]:
-    """
-    Priority:
-    1) Tracked recent_closed chats from session_state.json (not currently open).
-    2) Closed chats matching --days N (if explicitly > 0).
-    3) Closed chats from today; if none today, automatically the most recent day with closed chats.
-    """
-    by_id = {c.conv_id: c for c in all_chats}
+    by_uid = {c.uid: c for c in all_chats}
     q = query.strip().lower()
 
-    def matches_query(c: ChatItem) -> bool:
+    def matches(c: ChatItem) -> bool:
+        if tool != "all" and c.tool != tool:
+            return False
         if hide_noise and c.is_noise:
             return False
         if not include_open and c.is_open:
             return False
         if q:
-            hay = f"{c.title} {c.workspace} {c.conv_id} {c.modified_str}".lower()
+            hay = f"{c.tool} {c.tool_tag} {c.title} {c.workspace} {c.conv_id} {c.modified_str}".lower()
             return q in hay
         return True
 
-    recent_closed_entries = state.get("recent_closed", [])
     closed_chats: list[ChatItem] = []
-    for entry in recent_closed_entries:
-        c = by_id.get(entry.get("id", ""))
-        if c and matches_query(c):
+    for entry in state.get("recent_closed", []):
+        uid = f"{entry.get('tool', 'agy')}:{entry.get('id', '')}"
+        c = by_uid.get(uid)
+        if c and matches(c):
             closed_chats.append(c)
 
     if closed_chats:
@@ -758,12 +1424,13 @@ def select_auto_resume_chats(
             hide_noise=hide_noise,
             days=days_fallback,
             hide_open=not include_open,
+            tool=tool,
         )
         if max_count > 0:
             day_chats = day_chats[:max_count]
         return day_chats, f"fallback {days_fallback} hari terakhir ({len(day_chats)} chat)"
 
-    candidates = [c for c in all_chats if matches_query(c)]
+    candidates = [c for c in all_chats if matches(c)]
     if not candidates:
         return [], "tidak ada chat closed yang cocok"
 
@@ -779,8 +1446,11 @@ def select_auto_resume_chats(
     return chosen, f"fallback hari terakhir ada chat closed: {latest_day.isoformat()} ({len(chosen)} chat)"
 
 
+# ----------------------------- Watch & TUI -----------------------------
+
+
 def run_watch_loop(reload_fn, state_path: str, interval_sec: float) -> int:
-    print(f"[WATCH] Memantau session agy setiap {interval_sec:.1f}s -> {state_path}")
+    print(f"[WATCH] Memantau session AGY / Codex / Claude Code setiap {interval_sec:.1f}s -> {state_path}")
     print("Tekan Ctrl+C untuk berhenti.")
     try:
         first = True
@@ -795,8 +1465,9 @@ def run_watch_loop(reload_fn, state_path: str, interval_sec: float) -> int:
                 first = False
             if newly_closed:
                 for item in newly_closed:
+                    tag = TOOL_TAGS.get(item.get("tool", "agy"), "AGY")
                     print(
-                        f"[{ts}] CLOSED terdeteksi: {item['title'][:60]} ({item['id'][:8]}) "
+                        f"[{ts}] CLOSED [{tag}]: {item['title'][:58]} ({item['id'][:8]}) "
                         f"-> total recent-closed: {closed_cnt}"
                     )
             time.sleep(interval_sec)
@@ -809,6 +1480,7 @@ def run_tui(
     all_chats: list[ChatItem],
     source: str,
     initial_mode: str,
+    initial_tool: str,
     initial_query: str,
     hide_noise: bool,
     initial_days: int,
@@ -816,8 +1488,9 @@ def run_tui(
     state_path: str,
     reload_fn,
 ) -> tuple[list[ChatItem], str] | None:
-    selected_ids: set[str] = set()
+    selected_uids: set[str] = set()
     mode_idx = LAUNCH_MODES.index(normalize_mode(initial_mode))
+    tool_idx = TOOL_CHOICES.index(initial_tool) if initial_tool in TOOL_CHOICES else 0
     day_idx = DAY_FILTERS.index(initial_days) if initial_days in DAY_FILTERS else 0
     custom_days = initial_days if initial_days not in DAY_FILTERS else 0
     query = initial_query
@@ -831,15 +1504,17 @@ def run_tui(
     try:
         while True:
             active_days = custom_days if custom_days > 0 else DAY_FILTERS[day_idx]
+            active_tool = TOOL_CHOICES[tool_idx]
             visible = filter_chats(
                 all_chats,
                 query=query,
                 hide_noise=hide_noise,
                 days=active_days,
                 hide_open=hide_open,
+                tool=active_tool,
             )
-            term_size = shutil.get_terminal_size((120, 30))
-            width = max(70, term_size.columns)
+            term_size = shutil.get_terminal_size((125, 30))
+            width = max(78, term_size.columns)
             height = max(14, term_size.lines)
             list_rows = max(5, height - 8)
 
@@ -860,39 +1535,40 @@ def run_tui(
 
             lines: list[str] = []
             lines.append(
-                f"{ANSI_BOLD}{ANSI_CYAN}AGY Multi-Terminal Chat Resumer{ANSI_RESET}  "
-                f"{ANSI_DIM}(source: {source} | total: {len(all_chats)} | shown: {len(visible)}){ANSI_RESET}"
+                f"{ANSI_BOLD}{ANSI_CYAN}AI Multi-Terminal Resumer (AGY / Codex / Claude Code){ANSI_RESET}  "
+                f"{ANSI_DIM}(src: {source} | total: {len(all_chats)} | shown: {len(visible)}){ANSI_RESET}"
             )
             lines.append(
+                f"Tool: {ANSI_CYAN}{ANSI_BOLD}{active_tool.upper()}{ANSI_RESET} | "
                 f"Mode: {ANSI_GREEN}{ANSI_BOLD}{mode}{ANSI_RESET} | "
-                f"Sel: {ANSI_YELLOW}{ANSI_BOLD}{len(selected_ids)}{ANSI_RESET} | "
+                f"Sel: {ANSI_YELLOW}{ANSI_BOLD}{len(selected_uids)}{ANSI_RESET} | "
                 f"Day: {ANSI_MAGENTA}{day_label}{ANSI_RESET} | "
                 f"Open: {open_label} | Noise: {noise_label} | "
                 f"Filter: {ANSI_CYAN}{query or '-'}{ANSI_RESET}"
                 + (f" {ANSI_REVERSE} SEARCH {ANSI_RESET}" if searching else "")
             )
-            lines.append("-" * min(width - 1, 140))
-            header = f"  {'SEL':<3} {'NO':>3}  {'MODIFIED':<16}  {'WS':<12}  {'ST':<4}  {'ID':<8}  TITLE"
+            lines.append("-" * min(width - 1, 145))
+            header = f"  {'SEL':<3} {'NO':>3}  {'TOOL':<6}  {'MODIFIED':<16}  {'WS':<12}  {'ST':<4}  {'ID':<8}  TITLE"
             lines.append(f"{ANSI_BOLD}{truncate_text(header, width - 1)}{ANSI_RESET}")
 
             if not visible:
                 lines.append("  (Tidak ada chat yang cocok dengan filter saat ini)")
             else:
-                fixed_prefix = 59
+                fixed_prefix = 67
                 title_width = max(16, width - fixed_prefix - 2)
                 for i in range(scroll, min(len(visible), scroll + list_rows)):
                     item = visible[i]
-                    mark = "[x]" if item.conv_id in selected_ids else "[ ]"
+                    mark = "[x]" if item.uid in selected_uids else "[ ]"
                     ws = truncate_text(item.workspace_label, 12)
                     title = truncate_text(item.title, title_width)
                     row = (
-                        f"  {mark} {i + 1:>3}  {item.modified_str:<16}  "
+                        f"  {mark} {i + 1:>3}  {item.tool_tag:<6}  {item.modified_str:<16}  "
                         f"{ws:<12}  {item.state_tag:<4}  {item.conv_id[:8]}  {title}"
                     )
                     row = truncate_text(row, width - 1)
                     if i == cursor:
                         lines.append(f"{ANSI_REVERSE}{row.ljust(min(width - 1, len(row) + 1))}{ANSI_RESET}")
-                    elif item.conv_id in selected_ids:
+                    elif item.uid in selected_uids:
                         lines.append(f"{ANSI_GREEN}{row}{ANSI_RESET}")
                     elif item.is_open:
                         lines.append(f"{ANSI_DIM}{row}{ANSI_RESET}")
@@ -902,15 +1578,15 @@ def run_tui(
             while len(lines) < list_rows + 4:
                 lines.append("")
 
-            lines.append("-" * min(width - 1, 140))
+            lines.append("-" * min(width - 1, 145))
             if searching:
                 lines.append("Search: ketik kata kunci | Backspace hapus | Enter selesai | Esc reset filter")
             else:
                 lines.append(
-                    "Up/Down gerak | Space pilih | Enter run | m mode | d hari | o hide-open | s save-snap | / cari | a all | c clear | h noise | r reload | q quit"
+                    "Up/Down gerak | Space pilih | Enter run | t tool | m mode | d hari | o hide-open | s snap | / cari | a all | c clear | h noise | r reload | q quit"
                 )
             footer = flash_msg or (
-                f"CWD kursor: {visible[cursor].workspace or '(default home)'}"
+                f"[{visible[cursor].tool_tag}] CWD: {visible[cursor].workspace or '(default home)'}"
                 + (f" | Closed at: {visible[cursor].closed_at}" if visible[cursor].closed_at else "")
                 if visible
                 else ""
@@ -922,7 +1598,6 @@ def run_tui(
             flash_msg = ""
 
             ch = msvcrt.getwch()
-
             if ch == "\x03":
                 return None
 
@@ -964,19 +1639,22 @@ def run_tui(
             elif ch == "j" and visible:
                 cursor = (cursor + 1) % len(visible)
             elif ch == " " and visible:
-                cid = visible[cursor].conv_id
-                if cid in selected_ids:
-                    selected_ids.remove(cid)
+                uid = visible[cursor].uid
+                if uid in selected_uids:
+                    selected_uids.remove(uid)
                 else:
-                    selected_ids.add(cid)
+                    selected_uids.add(uid)
             elif ch in ("a", "A") and visible:
-                vis_ids = {c.conv_id for c in visible}
-                if vis_ids.issubset(selected_ids):
-                    selected_ids.difference_update(vis_ids)
+                vis_uids = {c.uid for c in visible}
+                if vis_uids.issubset(selected_uids):
+                    selected_uids.difference_update(vis_uids)
                 else:
-                    selected_ids.update(vis_ids)
+                    selected_uids.update(vis_uids)
             elif ch in ("c", "C"):
-                selected_ids.clear()
+                selected_uids.clear()
+            elif ch in ("t", "T"):
+                tool_idx = (tool_idx + 1) % len(TOOL_CHOICES)
+                cursor = 0
             elif ch in ("m", "M"):
                 mode_idx = (mode_idx + 1) % len(LAUNCH_MODES)
             elif ch in ("d", "D"):
@@ -999,8 +1677,8 @@ def run_tui(
                 sync_session_state(all_chats, state_path, persist=True)
                 flash_msg = "Daftar chat diperbarui."
             elif ch in ("\r", "\n"):
-                if selected_ids:
-                    ordered = [c for c in all_chats if c.conv_id in selected_ids]
+                if selected_uids:
+                    ordered = [c for c in all_chats if c.uid in selected_uids]
                     return ordered, LAUNCH_MODES[mode_idx]
                 if visible:
                     return [visible[cursor]], LAUNCH_MODES[mode_idx]
@@ -1013,12 +1691,12 @@ def print_chat_list(chats: list[ChatItem]) -> None:
     if not chats:
         print("Tidak ada chat ditemukan.")
         return
-    print(f"{'NO':>3}  {'MODIFIED':<16}  {'WS':<14}  {'ST':<4}  {'ID':<36}  TITLE")
-    print("-" * 115)
+    print(f"{'NO':>3}  {'TOOL':<6}  {'MODIFIED':<16}  {'WS':<14}  {'ST':<4}  {'ID':<36}  TITLE")
+    print("-" * 124)
     for idx, c in enumerate(chats, 1):
         print(
-            f"{idx:>3}  {c.modified_str:<16}  {truncate_text(c.workspace_label, 14):<14}  "
-            f"{c.state_tag:<4}  {c.conv_id}  {truncate_text(c.title, 55)}"
+            f"{idx:>3}  {c.tool_tag:<6}  {c.modified_str:<16}  {truncate_text(c.workspace_label, 14):<14}  "
+            f"{c.state_tag:<4}  {c.conv_id}  {truncate_text(c.title, 52)}"
         )
 
 
@@ -1026,14 +1704,25 @@ def resolve_ids(all_chats: list[ChatItem], targets: list[str]) -> list[ChatItem]
     resolved: list[ChatItem] = []
     seen: set[str] = set()
     for target in targets:
-        t = target.strip().lower()
-        matches = [c for c in all_chats if c.conv_id.lower().startswith(t)]
+        raw = target.strip().lower()
+        tool_pref = ""
+        if ":" in raw:
+            t_part, id_part = raw.split(":", 1)
+            if t_part in TOOLS:
+                tool_pref, raw = t_part, id_part
+        matches = [
+            c
+            for c in all_chats
+            if c.conv_id.lower().startswith(raw) and (not tool_pref or c.tool == tool_pref)
+        ]
         if len(matches) == 1:
-            if matches[0].conv_id not in seen:
+            if matches[0].uid not in seen:
                 resolved.append(matches[0])
-                seen.add(matches[0].conv_id)
+                seen.add(matches[0].uid)
         elif len(matches) > 1:
-            raise SystemExit(f"ID prefix '{target}' cocok dengan {len(matches)} chat; gunakan prefix lebih panjang.")
+            raise SystemExit(
+                f"ID prefix '{target}' cocok dengan {len(matches)} chat; gunakan prefix lebih panjang atau format tool:id."
+            )
         else:
             raise SystemExit(f"ID chat '{target}' tidak ditemukan.")
     return resolved
@@ -1048,7 +1737,13 @@ def parse_exact_date(raw: str) -> date:
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(
-        description="Resume recent Antigravity (agy) chats (auto recent-closed / per hari / multi-terminal)."
+        description="Resume recent chats untuk AGY, Codex CLI, dan Claude Code dalam multi-terminal."
+    )
+    p.add_argument(
+        "--tool",
+        choices=TOOL_CHOICES,
+        default="all",
+        help="Filter tool: all (default), agy, codex, claude",
     )
     p.add_argument(
         "--mode",
@@ -1056,36 +1751,31 @@ def parse_args() -> argparse.Namespace:
         default="wt-tabs",
         help="Mode terminal: wt-tabs (default), wt-windows, wt-panes, console-windows",
     )
-    p.add_argument(
-        "--auto",
-        action="store_true",
-        help="Auto-resume chat recent-closed dari snapshot; jika kosong, otomatis fallback ke chat closed hari ini / hari terakhir",
-    )
+    p.add_argument("--auto", action="store_true", help="Auto-resume recent-closed snapshot (fallback otomatis ke hari terakhir)")
     p.add_argument("--today", action="store_true", help="Langsung resume semua chat closed hari ini")
     p.add_argument("--yesterday", action="store_true", help="Langsung resume semua chat closed kemarin")
-    p.add_argument("--days", type=int, default=0, help="Filter / langsung resume chat N hari terakhir (1=hari ini, 2=hari ini+kemarin)")
-    p.add_argument("--date", default="", help="Langsung resume chat pada tanggal tertentu (YYYY-MM-DD)")
-    p.add_argument("--save-session", action="store_true", help="Simpan snapshot chat yang sedang OPEN sekarang lalu keluar")
-    p.add_argument("--watch", action="store_true", help="Pantau proses agy terus-menerus agar chat yang ditutup tercatat sebagai recent-closed")
+    p.add_argument("--days", type=int, default=0, help="Resume chat N hari terakhir (1=hari ini, 2=hari ini+kemarin)")
+    p.add_argument("--date", default="", help="Resume chat pada tanggal tertentu (YYYY-MM-DD)")
+    p.add_argument("--save-session", action="store_true", help="Simpan snapshot chat OPEN saat ini lalu keluar")
+    p.add_argument("--watch", action="store_true", help="Pantau session terus-menerus agar chat yang ditutup tercatat")
     p.add_argument("--watch-interval", type=float, default=3.0, help="Interval polling --watch dalam detik (default 3.0)")
     p.add_argument("--top", type=int, default=0, help="Langsung resume N chat terbaru tanpa TUI")
-    p.add_argument(
-        "--max",
-        type=int,
-        default=DEFAULT_BATCH_MAX,
-        help=f"Batas maksimal chat per launch otomatis/per-hari untuk mencegah beban berlebih (default {DEFAULT_BATCH_MAX}, 0=tanpa batas)",
-    )
-    p.add_argument("--ids", nargs="+", help="Langsung resume daftar conversation ID (full atau prefix)")
+    p.add_argument("--max", type=int, default=DEFAULT_BATCH_MAX, help=f"Batas maksimal chat batch (default {DEFAULT_BATCH_MAX}, 0=tanpa batas)")
+    p.add_argument("--ids", nargs="+", help="Langsung resume daftar ID (full/prefix atau tool:prefix)")
     p.add_argument("--list", action="store_true", help="Tampilkan daftar recent chat lalu keluar")
-    p.add_argument("-s", "--search", default="", help="Filter kata kunci (judul, workspace, ID)")
+    p.add_argument("-s", "--search", default="", help="Filter kata kunci (tool, judul, workspace, ID)")
     p.add_argument("--limit", type=int, default=60, help="Jumlah maksimal chat ditampilkan pada --list / TUI (0 = semua)")
-    p.add_argument("--include-open", action="store_true", help="Ikutkan juga chat yang saat ini sudah OPEN di terminal lain")
+    p.add_argument("--include-open", action="store_true", help="Ikutkan juga chat yang saat ini sudah OPEN")
     p.add_argument("--show-noise", action="store_true", help="Tampilkan juga chat kosong/'/'")
-    p.add_argument("--include-subagents", action="store_true", help="Sertakan chat subagent (non-top-level)")
-    p.add_argument("--include-ide", action="store_true", help="Sertakan chat dari app_data_dir non-CLI")
-    p.add_argument("--agy-args", default="", help="Argumen tambahan untuk agy (divalidasi allowlist)")
+    p.add_argument("--include-subagents", action="store_true", help="Sertakan chat subagent")
+    p.add_argument("--include-ide", action="store_true", help="Sertakan chat AGY dari app_data_dir non-CLI")
+    p.add_argument("--agy-args", default="", help="Flag tambahan untuk AGY (divalidasi allowlist)")
+    p.add_argument("--codex-args", default="", help="Flag tambahan untuk Codex (divalidasi allowlist)")
+    p.add_argument("--claude-args", default="", help="Flag tambahan untuk Claude Code (divalidasi allowlist)")
     p.add_argument("--stagger-ms", type=int, default=350, help="Jeda antar terminal (ms) saat multi-launch")
-    p.add_argument("--db-path", default=DEFAULT_DB_PATH, help="Override path conversation_summaries.db")
+    p.add_argument("--db-path", default=DEFAULT_DB_PATH, help="Override path conversation_summaries.db (AGY)")
+    p.add_argument("--codex-dir", default=CODEX_DATA_DIR, help="Override folder data Codex (~/.codex)")
+    p.add_argument("--claude-dir", default=CLAUDE_DATA_DIR, help="Override folder data Claude Code (~/.claude)")
     p.add_argument("--state-path", default=DEFAULT_STATE_PATH, help="Override path session_state.json")
     p.add_argument("--dry-run", action="store_true", help="Cetak perintah launch tanpa membuka terminal")
     return p.parse_args()
@@ -1097,32 +1787,26 @@ def main() -> int:
     enable_windows_ansi()
     args = parse_args()
 
-    try:
-        extra_args, flag_warnings = validate_agy_args(args.agy_args)
-    except ValueError as exc:
-        print(f"Error validasi --agy-args: {exc}", file=sys.stderr)
-        return 2
+    tool_extra_args: dict[str, list[str]] = {}
+    for tool_name, raw in (("agy", args.agy_args), ("codex", args.codex_args), ("claude", args.claude_args)):
+        try:
+            toks, warns = validate_tool_args(tool_name, raw)
+            tool_extra_args[tool_name] = toks
+            if warns:
+                print(f"Peringatan [{tool_name.upper()}]: flag berisiko tinggi aktif: {', '.join(warns)}")
+        except ValueError as exc:
+            print(f"Error validasi --{tool_name}-args: {exc}", file=sys.stderr)
+            return 2
 
-    if flag_warnings:
-        print(f"Peringatan: flag berisiko tinggi aktif: {', '.join(flag_warnings)}")
-
-    agy_exe = find_safe_executable(
-        "agy",
-        [os.path.join(os.environ.get("LOCALAPPDATA", ""), "agy", "bin", "agy.exe")],
-    )
-    if not agy_exe:
-        print("Error: agy.exe tidak ditemukan di %LOCALAPPDATA%\\agy\\bin maupun PATH.", file=sys.stderr)
-        return 1
-
-    wt_exe = find_safe_executable(
-        "wt",
-        [os.path.join(os.environ.get("LOCALAPPDATA", ""), "Microsoft", "WindowsApps", "wt.exe")],
-    )
+    tool_exes = discover_tool_executables()
 
     def reload_fn() -> tuple[list[ChatItem], str]:
-        return load_chats(
-            agy_exe=agy_exe,
-            db_path=args.db_path,
+        return load_all_chats(
+            tool_filter=args.tool,
+            tool_exes=tool_exes,
+            agy_db_path=args.db_path,
+            codex_dir=args.codex_dir,
+            claude_dir=args.claude_dir,
             include_subagents=args.include_subagents,
             include_ide=args.include_ide,
         )
@@ -1143,7 +1827,8 @@ def main() -> int:
         print(f"Snapshot tersimpan ke: {args.state_path}")
         print(f"  Chat OPEN aktif  : {len(open_items)}")
         for i, item in enumerate(open_items, 1):
-            print(f"    {i}. {item['title'][:65]} ({item['id'][:8]})")
+            tag = TOOL_TAGS.get(item.get("tool", "agy"), "AGY")
+            print(f"    {i}. [{tag}] {item['title'][:60]} ({item['id'][:8]})")
         print(f"  Recent-closed    : {len(closed_items)} (baru terdeteksi: {len(newly_closed)})")
         return 0
 
@@ -1155,11 +1840,27 @@ def main() -> int:
             days=effective_days,
             exact_date=exact_date,
             hide_open=False,
+            tool=args.tool,
         )
         if args.limit > 0:
             filtered = filtered[: args.limit]
         print_chat_list(filtered)
         return 0
+
+    def do_launch(chosen: list[ChatItem], chosen_mode: str) -> int:
+        rc, _, _, _ = launch_chats(
+            chats=chosen,
+            mode=chosen_mode,
+            tool_exes=tool_exes,
+            tool_extra_args=tool_extra_args,
+            stagger_ms=args.stagger_ms,
+            dry_run=args.dry_run,
+            include_open=args.include_open,
+            agy_db_path=args.db_path,
+            codex_dir=args.codex_dir,
+            claude_dir=args.claude_dir,
+        )
+        return rc
 
     if args.auto:
         chosen, reason = select_auto_resume_chats(
@@ -1170,12 +1871,10 @@ def main() -> int:
             include_open=args.include_open,
             days_fallback=effective_days,
             max_count=args.max,
+            tool=args.tool,
         )
         print(f"[AUTO] Sumber: {reason}")
-        rc, _, _ = launch_chats(
-            chosen, mode, agy_exe, wt_exe, extra_args, args.stagger_ms, args.dry_run, args.include_open, args.db_path
-        )
-        return rc
+        return do_launch(chosen, mode)
 
     if args.today or args.yesterday or args.date or args.days > 0:
         chosen = filter_chats(
@@ -1185,20 +1884,14 @@ def main() -> int:
             days=effective_days,
             exact_date=exact_date,
             hide_open=not args.include_open,
+            tool=args.tool,
         )
         if args.max > 0:
             chosen = chosen[: args.max]
-        rc, _, _ = launch_chats(
-            chosen, mode, agy_exe, wt_exe, extra_args, args.stagger_ms, args.dry_run, args.include_open, args.db_path
-        )
-        return rc
+        return do_launch(chosen, mode)
 
     if args.ids:
-        chosen = resolve_ids(all_chats, args.ids)
-        rc, _, _ = launch_chats(
-            chosen, mode, agy_exe, wt_exe, extra_args, args.stagger_ms, args.dry_run, args.include_open, args.db_path
-        )
-        return rc
+        return do_launch(resolve_ids(all_chats, args.ids), mode)
 
     if args.top > 0:
         filtered = filter_chats(
@@ -1206,17 +1899,14 @@ def main() -> int:
             query=args.search,
             hide_noise=hide_noise,
             hide_open=not args.include_open,
+            tool=args.tool,
         )
-        chosen = filtered[: args.top]
-        rc, _, _ = launch_chats(
-            chosen, mode, agy_exe, wt_exe, extra_args, args.stagger_ms, args.dry_run, args.include_open, args.db_path
-        )
-        return rc
+        return do_launch(filtered[: args.top], mode)
 
     if not sys.stdin.isatty():
-        filtered = filter_chats(all_chats, args.search, hide_noise)
+        filtered = filter_chats(all_chats, args.search, hide_noise, tool=args.tool)
         print_chat_list(filtered[: (args.limit if args.limit > 0 else 20)])
-        print("\nTip: gunakan --auto, --today, --yesterday, --days N, --date YYYY-MM-DD, --top N, atau jalankan di terminal interaktif.")
+        print("\nTip: gunakan --tool agy|codex|claude|all, --auto, --today, --days N, --top N, atau jalankan di terminal interaktif.")
         return 0
 
     tui_chats = all_chats[: args.limit] if args.limit > 0 else all_chats
@@ -1229,6 +1919,7 @@ def main() -> int:
         all_chats=tui_chats,
         source=source,
         initial_mode=mode,
+        initial_tool=args.tool,
         initial_query=args.search,
         hide_noise=hide_noise,
         initial_days=effective_days,
@@ -1241,10 +1932,7 @@ def main() -> int:
         return 0
 
     chosen, chosen_mode = result
-    rc, _, _ = launch_chats(
-        chosen, chosen_mode, agy_exe, wt_exe, extra_args, args.stagger_ms, args.dry_run, args.include_open, args.db_path
-    )
-    return rc
+    return do_launch(chosen, chosen_mode)
 
 
 if __name__ == "__main__":

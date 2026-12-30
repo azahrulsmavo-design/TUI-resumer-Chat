@@ -1,69 +1,78 @@
-# AGY Multi-Terminal Chat Resumer
+# AI Multi-Terminal Chat Resumer (AGY / Codex / Claude Code)
 
-Alat desktop (`.exe`) dan CLI/TUI untuk Windows guna melakukan resume banyak recent chat Antigravity (`agy`) secara paralel di multi-terminal, lengkap dengan mode auto-resume recent closed dan fallback berdasarkan hari.
+Alat desktop (`.exe`) dan CLI/TUI untuk Windows guna melakukan resume banyak recent chat **Antigravity (`agy`)**, **OpenAI Codex CLI (`codex`)**, dan **Anthropic Claude Code (`claude`)** secara paralel di multi-terminal, lengkap dengan mode auto-resume recent closed dan fallback berdasarkan hari.
 
 ## Preview
 
 ### Demo Alur Penggunaan (Animated)
-![Demo AGY Multi-Terminal Resumer](assets/demo.gif)
+![Demo AI Multi-Terminal Resumer](assets/demo.gif)
 
 ### Tampilan UI Desktop
-![Tampilan UI AGY Multi-Terminal Resumer](assets/preview-ui.png)
+![Tampilan UI AI Multi-Terminal Resumer](assets/preview-ui.png)
 
 ## Cara Pakai Cepat (Tanpa Install Python)
 
 1. Unduh file siap pakai: [`dist/AGY-Resume.exe`](dist/AGY-Resume.exe) (Windows 64-bit).
 2. Letakkan di Desktop atau folder mana saja, lalu klik 2x untuk menjalankan.
    - Jika Windows SmartScreen muncul saat pertama kali dibuka, klik **More info -> Run anyway**.
-3. Pastikan `agy` CLI (`agy.exe`) sudah terpasang di PC Anda.
+3. Pastikan minimal salah satu CLI (`agy`, `codex`, atau `claude`) sudah terpasang di PC Anda.
 
-Program otomatis membaca database dan status lock `agy` milik akun Windows lokal (`%USERPROFILE%\.gemini\antigravity-cli`), serta menyimpan state/konfigurasi di `%LOCALAPPDATA%\agy-resume\`.
+Program otomatis membaca riwayat chat lokal akun Windows Anda (`~/.gemini/antigravity-cli`, `~/.codex`, `~/.claude`) serta menyimpan snapshot & preferensi UI di `%LOCALAPPDATA%\agy-resume\`.
+
+## Dukungan Tool & Format Sesi
+
+| Tool | Lokasi Data Lokal | Perintah Resume | Deteksi Sesi Aktif (`OPEN`) |
+| --- | --- | --- | --- |
+| **AGY** | `%USERPROFILE%\.gemini\antigravity-cli\conversation_summaries.db` (fallback `agy conversations list`) | `agy.exe --resume <id>` | OS file lock `presence\<id>.lock` |
+| **Codex CLI** | `%USERPROFILE%\.codex\state_*.sqlite` (fallback `sessions\**\*.jsonl` + `session_index.jsonl`) | `codex.exe resume <id>` | OS file lock `thread-writer-locks\` |
+| **Claude Code** | `%USERPROFILE%\.claude\projects\*\sessions-index.json`, `*.jsonl`, `history.jsonl` | `claude --resume <id>` | PID aktif pada `sessions\*.json` |
+
+Anda juga dapat mencampur chat dari **AGY + Codex + Claude Code sekaligus** dalam satu jendela Windows Terminal multi-tab atau split-pane.
 
 ## Fitur Utama
 
-- **Multi-Terminal Paralel:**
-  - `wt-tabs` (default): 1 jendela Windows Terminal berisi multi-tab (1 tab per chat).
+- **4 Mode Multi-Terminal Paralel:**
+  - `wt-tabs` (default): 1 jendela Windows Terminal berisi multi-tab (tiap tab berlabel `[AGY]` / `[CODEX]` / `[CLAUDE]` + judul chat).
   - `wt-windows`: jendela Windows Terminal terpisah per chat.
   - `wt-panes`: split pane sejajar dalam 1 tab Windows Terminal.
-  - `console-windows`: jendela konsol terpisah langsung menjalankan `agy.exe` (otomatis menjadi fallback jika Windows Terminal belum terpasang).
+  - `console-windows`: jendela konsol terpisah langsung menjalankan CLI (otomatis menjadi fallback jika Windows Terminal belum terpasang).
 - **Auto-Resume Recent Closed + Fallback Hari:**
-  - Mendeteksi status live `OPEN` vs `CLSD/idle` lewat OS file lock pada `presence\<id>.lock`.
-  - Tombol **Auto Resume (Closed / Hari)** otomatis membuka ulang chat dari snapshot `recent_closed`; jika snapshot belum ada, otomatis fallback ke chat closed hari ini atau hari terakhir yang memiliki chat closed.
+  - Tombol **Auto Resume (Closed / Hari)** otomatis membuka ulang chat dari snapshot `recent_closed`; jika kosong, otomatis fallback ke chat closed hari ini atau hari terakhir yang memiliki chat closed.
   - Chat yang sedang `OPEN` otomatis dilewati agar tidak membuka sesi duplikat.
-- **Filter Lengkap:** Pencarian judul/workspace/ID, filter hari (`Hari Ini`, `Kemarin`, `2 Hari`, `7 Hari`, atau `--date YYYY-MM-DD`), dan penyembunyian chat kosong (`/`).
+- **Filter Lengkap:** Filter `Tool` (`Semua Tool`, `AGY`, `Codex`, `Claude Code`), pencarian kata kunci, filter `Hari` (`Hari Ini`, `Kemarin`, `2 Hari`, `7 Hari`, `--date YYYY-MM-DD`), dan penyembunyian chat kosong (`/`).
+- **Flag CLI Per-Tool:** Menyimpan flag opsional terpisah untuk AGY, Codex, dan Claude Code.
 - **Workspace Otomatis:** Tiap terminal dibuka langsung di direktori workspace asal chat tersebut.
 
 ## Fitur Keamanan (Safety Hardening)
 
-- **Eksekusi Langsung Tanpa PowerShell / Base64:** Menjalankan `agy.exe --resume <id>` langsung lewat argumen proses (`wt.exe -w <window_name>` atau `CREATE_NEW_CONSOLE`), tanpa `-EncodedCommand` maupun shell interpolation.
-- **Read-Only Database Lock:** Koneksi SQLite menggunakan `mode=ro` + `PRAGMA query_only = ON` sehingga tidak pernah menulis ke database internal `agy`.
-- **Validasi Ketat:** Validasi UUID `conversation_id`, allowlist flag untuk kolom `Flag AGY` (menolak karakter shell `;`, `|`, `&`, `` ` `` serta meminta konfirmasi khusus untuk `--dangerously-skip-permissions`), dan pemblokiran path jaringan UNC (`\\server\share`).
-- **Pre-Launch Re-Check & Batas Aman:** Pengecekan ulang status lock sesaat sebelum launch untuk mencegah duplikasi sesi, batas aman batch maksimal (konfirmasi > 5 terminal, batas keras 20 di GUI / default `--max 10` di CLI), serta debounce tombol launch.
-- **Anti-Hijack Binary:** Pencarian `agy.exe` / `wt.exe` memprioritaskan path terpercaya dan mengecualikan direktori kerja aktif (CWD).
+- **Eksekusi Langsung Tanpa PowerShell / Base64:** Menjalankan `agy.exe` / `codex.exe` / `claude` langsung lewat argumen proses (`wt.exe -w <window_name>` atau `CREATE_NEW_CONSOLE`), tanpa `-EncodedCommand` maupun shell interpolation.
+- **Read-Only Database Lock:** Koneksi SQLite (AGY & Codex) memakai `mode=ro` + `PRAGMA query_only = ON` sehingga tidak pernah mengubah database internal CLI.
+- **Validasi Ketat Per-Tool:** Validasi UUID session ID, allowlist flag terpisah untuk AGY / Codex / Claude Code (menolak `;`, `|`, `&`, `` ` ``, newline, serta konfirmasi khusus untuk flag berisiko seperti `--dangerously-skip-permissions`, `--yolo`, `--dangerously-bypass-approvals-and-sandbox`), dan pemblokiran path jaringan UNC (`\\server\share`).
+- **Pre-Launch Re-Check & Batas Aman:** Pengecekan ulang status lock/PID sesaat sebelum launch, batas aman batch (konfirmasi > 5 terminal, batas keras 20 di GUI / default `--max 10` di CLI), serta debounce tombol launch.
+- **Anti-Hijack Binary:** Pencarian executable memprioritaskan path terpercaya dan mengecualikan direktori kerja aktif (CWD).
 
 ## Mode CLI / TUI (Opsional, Membutuhkan Python 3.10+)
 
 ```powershell
-# Buka TUI interaktif
+# Buka TUI interaktif (tombol t = ganti filter tool)
 .\agy-resume.cmd
+
+# Lihat chat terbaru dari semua tool atau tool tertentu
+.\agy-resume.cmd --list --limit 15
+.\agy-resume.cmd --tool codex --list
+.\agy-resume.cmd --tool claude --list
 
 # Auto-resume recent closed (fallback otomatis ke hari terakhir)
 .\agy-auto-resume.cmd
+.\agy-auto-resume.cmd --tool codex
 
-# Simpan snapshot chat OPEN saat ini sebelum menutup terminal / restart PC
+# Resume berdasarkan hari / tanggal dengan flag per-tool
+.\agy-resume.cmd --today --agy-args "--model gemini-4-neon-high" --codex-args "--full-auto" --claude-args "--model sonnet"
+.\agy-resume.cmd --days 2 --mode wt-panes
+
+# Simpan snapshot OPEN atau pantau terus-menerus
 .\agy-resume.cmd --save-session
-
-# Pantau live agar setiap chat yang ditutup otomatis masuk ke recent_closed
 .\agy-resume.cmd --watch
-
-# Resume berdasarkan hari / tanggal
-.\agy-resume.cmd --today
-.\agy-resume.cmd --yesterday
-.\agy-resume.cmd --days 2
-.\agy-resume.cmd --date 2026-12-29
-
-# Simulasi tanpa membuka terminal
-.\agy-resume.cmd --auto --dry-run
 ```
 
 ## Build `.exe` dari Source
