@@ -1,0 +1,8 @@
+__pycache__/
+*.py[cod]
+build/
+*.spec
+session_state.json
+ui_config.json
+*.tmp
+_test_state.json
