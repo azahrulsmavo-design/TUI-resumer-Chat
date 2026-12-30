@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Simple, hardened desktop GUI for AGY / Codex / Claude Code Multi-Terminal Resumer."""
+"""Simple, hardened desktop GUI for AI TUI Resumer (AGY / Codex / Claude Code)."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ import threading
 import tkinter as tk
 from tkinter import messagebox, ttk
 
-import agy_resume as core
+import ai_tui_resumer as core
 
 CONFIG_PATH = os.path.join(core.STATE_DIR, "ui_config.json")
 WARN_CONFIRM_THRESHOLD = 5
@@ -77,10 +77,11 @@ def save_ui_config(cfg: dict) -> None:
         pass
 
 
-class AgyResumeApp:
+class AiTuiResumerApp:
     def __init__(self, root: tk.Tk) -> None:
+        core.migrate_legacy_state_if_needed()
         self.root = root
-        self.root.title("AI Multi-Terminal Resumer (AGY / Codex / Claude Code)")
+        self.root.title("AI TUI Resumer (AGY / Codex / Claude Code)")
         self.root.geometry("1040x610")
         self.root.minsize(920, 480)
         self.root.configure(bg="#F8FAFC")
@@ -133,7 +134,7 @@ class AgyResumeApp:
 
     def _set_window_icon(self) -> None:
         base_dir = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
-        ico_path = os.path.join(base_dir, "agy_resume.ico")
+        ico_path = os.path.join(base_dir, "ai_tui_resumer.ico")
         if os.path.isfile(ico_path):
             try:
                 self.root.iconbitmap(ico_path)
@@ -200,7 +201,7 @@ class AgyResumeApp:
         top_row = ttk.Frame(container)
         top_row.pack(fill=tk.X, pady=(0, 8))
 
-        ttk.Label(top_row, text="AI Multi-Terminal Resumer", style="Title.TLabel").pack(side=tk.LEFT)
+        ttk.Label(top_row, text="AI TUI Resumer", style="Title.TLabel").pack(side=tk.LEFT)
         self.summary_label = ttk.Label(top_row, text="", style="Muted.TLabel")
         self.summary_label.pack(side=tk.RIGHT)
 
@@ -682,7 +683,7 @@ class AgyResumeApp:
 
 def main() -> int:
     root = tk.Tk()
-    AgyResumeApp(root)
+    AiTuiResumerApp(root)
     if root.winfo_exists():
         root.mainloop()
     return 0

@@ -32,8 +32,24 @@ DEFAULT_DB_PATH = os.path.join(AGY_DATA_DIR, "conversation_summaries.db")
 CODEX_DATA_DIR = os.path.join(HOME_DIR, ".codex")
 CLAUDE_DATA_DIR = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(HOME_DIR, ".claude")
 
-STATE_DIR = os.path.join(os.environ.get("LOCALAPPDATA") or HOME_DIR, "agy-resume")
+STATE_DIR = os.path.join(os.environ.get("LOCALAPPDATA") or HOME_DIR, "ai-tui-resumer")
+LEGACY_STATE_DIR = os.path.join(os.environ.get("LOCALAPPDATA") or HOME_DIR, "agy-resume")
 DEFAULT_STATE_PATH = os.path.join(STATE_DIR, "session_state.json")
+
+
+def migrate_legacy_state_if_needed() -> None:
+    """One-time copy of state/config from legacy %LOCALAPPDATA%\\agy-resume if new dir is empty."""
+    if not os.path.isdir(LEGACY_STATE_DIR):
+        return
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        for fname in ("session_state.json", "ui_config.json"):
+            src = os.path.join(LEGACY_STATE_DIR, fname)
+            dst = os.path.join(STATE_DIR, fname)
+            if os.path.isfile(src) and not os.path.isfile(dst):
+                shutil.copy2(src, dst)
+    except Exception:
+        pass
 
 LAUNCH_MODES = ("wt-tabs", "wt-windows", "wt-panes", "console-windows")
 LEGACY_MODE_MAP = {"pwsh-windows": "console-windows"}
@@ -1241,7 +1257,7 @@ def launch_chats(
         mode = "console-windows"
 
     fallback_cwd = get_safe_fallback_cwd()
-    win_name = f"ai-resume-{os.getpid()}-{int(time.time())}"
+    win_name = f"ai-tui-resumer-{os.getpid()}-{int(time.time())}"
     launch_plan: list[tuple[ChatItem, str, list[str], float]] = []
 
     for idx, chat in enumerate(valid_chats):
@@ -1535,7 +1551,7 @@ def run_tui(
 
             lines: list[str] = []
             lines.append(
-                f"{ANSI_BOLD}{ANSI_CYAN}AI Multi-Terminal Resumer (AGY / Codex / Claude Code){ANSI_RESET}  "
+                f"{ANSI_BOLD}{ANSI_CYAN}AI TUI Resumer (AGY / Codex / Claude Code){ANSI_RESET}  "
                 f"{ANSI_DIM}(src: {source} | total: {len(all_chats)} | shown: {len(visible)}){ANSI_RESET}"
             )
             lines.append(
@@ -1785,6 +1801,7 @@ def main() -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     enable_windows_ansi()
+    migrate_legacy_state_if_needed()
     args = parse_args()
 
     tool_extra_args: dict[str, list[str]] = {}

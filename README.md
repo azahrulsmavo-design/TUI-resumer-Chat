@@ -1,23 +1,23 @@
-# AI Multi-Terminal Chat Resumer (AGY / Codex / Claude Code)
+# AI TUI Resumer (AGY / Codex / Claude Code)
 
 Alat desktop (`.exe`) dan CLI/TUI untuk Windows guna melakukan resume banyak recent chat **Antigravity (`agy`)**, **OpenAI Codex CLI (`codex`)**, dan **Anthropic Claude Code (`claude`)** secara paralel di multi-terminal, lengkap dengan mode auto-resume recent closed dan fallback berdasarkan hari.
 
 ## Preview
 
 ### Demo Alur Penggunaan (Animated)
-![Demo AI Multi-Terminal Resumer](assets/demo.gif)
+![Demo AI TUI Resumer](assets/demo.gif)
 
 ### Tampilan UI Desktop
-![Tampilan UI AI Multi-Terminal Resumer](assets/preview-ui.png)
+![Tampilan UI AI TUI Resumer](assets/preview-ui.png)
 
 ## Cara Pakai Cepat (Tanpa Install Python)
 
-1. Unduh file siap pakai: [`dist/AGY-Resume.exe`](dist/AGY-Resume.exe) (Windows 64-bit).
+1. Unduh file siap pakai: [`dist/AI-TUI-Resumer.exe`](dist/AI-TUI-Resumer.exe) (Windows 64-bit).
 2. Letakkan di Desktop atau folder mana saja, lalu klik 2x untuk menjalankan.
    - Jika Windows SmartScreen muncul saat pertama kali dibuka, klik **More info -> Run anyway**.
 3. Pastikan minimal salah satu CLI (`agy`, `codex`, atau `claude`) sudah terpasang di PC Anda.
 
-Program otomatis membaca riwayat chat lokal akun Windows Anda (`~/.gemini/antigravity-cli`, `~/.codex`, `~/.claude`) serta menyimpan snapshot & preferensi UI di `%LOCALAPPDATA%\agy-resume\`.
+Program otomatis membaca riwayat chat lokal akun Windows Anda (`~/.gemini/antigravity-cli`, `~/.codex`, `~/.claude`) serta menyimpan snapshot & preferensi UI di `%LOCALAPPDATA%\ai-tui-resumer\`.
 
 ## Dukungan Tool & Format Sesi
 
@@ -55,24 +55,24 @@ Anda juga dapat mencampur chat dari **AGY + Codex + Claude Code sekaligus** dala
 
 ```powershell
 # Buka TUI interaktif (tombol t = ganti filter tool)
-.\agy-resume.cmd
+.\ai-tui-resumer.cmd
 
 # Lihat chat terbaru dari semua tool atau tool tertentu
-.\agy-resume.cmd --list --limit 15
-.\agy-resume.cmd --tool codex --list
-.\agy-resume.cmd --tool claude --list
+.\ai-tui-resumer.cmd --list --limit 15
+.\ai-tui-resumer.cmd --tool codex --list
+.\ai-tui-resumer.cmd --tool claude --list
 
 # Auto-resume recent closed (fallback otomatis ke hari terakhir)
-.\agy-auto-resume.cmd
-.\agy-auto-resume.cmd --tool codex
+.\ai-tui-auto-resume.cmd
+.\ai-tui-auto-resume.cmd --tool codex
 
 # Resume berdasarkan hari / tanggal dengan flag per-tool
-.\agy-resume.cmd --today --agy-args "--model gemini-4-neon-high" --codex-args "--full-auto" --claude-args "--model sonnet"
-.\agy-resume.cmd --days 2 --mode wt-panes
+.\ai-tui-resumer.cmd --today --agy-args "--model gemini-4-neon-high" --codex-args "--full-auto" --claude-args "--model sonnet"
+.\ai-tui-resumer.cmd --days 2 --mode wt-panes
 
 # Simpan snapshot OPEN atau pantau terus-menerus
-.\agy-resume.cmd --save-session
-.\agy-resume.cmd --watch
+.\ai-tui-resumer.cmd --save-session
+.\ai-tui-resumer.cmd --watch
 ```
 
 ## Build `.exe` dari Source
@@ -82,4 +82,4 @@ python -m pip install pyinstaller
 .\build_exe.cmd
 ```
 
-Hasil build akan dibuat di `dist\AGY-Resume.exe` dan otomatis disalin ke Desktop Anda.
+Hasil build akan dibuat di `dist\AI-TUI-Resumer.exe` dan otomatis disalin ke Desktop Anda.
