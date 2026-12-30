@@ -2,6 +2,14 @@
 
 Alat desktop (`.exe`) dan CLI/TUI untuk Windows guna melakukan resume banyak recent chat Antigravity (`agy`) secara paralel di multi-terminal, lengkap dengan mode auto-resume recent closed dan fallback berdasarkan hari.
 
+## Preview
+
+### Demo Alur Penggunaan (Animated)
+![Demo AGY Multi-Terminal Resumer](assets/demo.gif)
+
+### Tampilan UI Desktop
+![Tampilan UI AGY Multi-Terminal Resumer](assets/preview-ui.png)
+
 ## Cara Pakai Cepat (Tanpa Install Python)
 
 1. Unduh file siap pakai: [`dist/AGY-Resume.exe`](dist/AGY-Resume.exe) (Windows 64-bit).
