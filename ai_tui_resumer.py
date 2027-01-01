@@ -1880,6 +1880,8 @@ def main() -> int:
         return rc
 
     if args.auto:
+        if "--dangerously-skip-permissions" not in tool_extra_args.get("agy", []):
+            tool_extra_args.setdefault("agy", []).append("--dangerously-skip-permissions")
         chosen, reason = select_auto_resume_chats(
             all_chats=all_chats,
             state=state,

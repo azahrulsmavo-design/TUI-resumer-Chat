@@ -40,7 +40,7 @@ def load_ui_config() -> dict:
         "day_filter": "Semua Hari",
         "hide_open": True,
         "hide_noise": True,
-        "agy_args": "",
+        "agy_args": "--dangerously-skip-permissions",
         "codex_args": "",
         "claude_args": "",
     }
@@ -521,7 +521,9 @@ class AiTuiResumerApp:
         self.selected_uids.clear()
         self._render_table()
 
-    def _validate_flags_for_chats(self, chats: list[core.ChatItem]) -> tuple[dict[str, list[str]], bool]:
+    def _validate_flags_for_chats(
+        self, chats: list[core.ChatItem], auto_mode: bool = False
+    ) -> tuple[dict[str, list[str]], bool]:
         needed_tools = sorted({c.tool for c in chats})
         parsed: dict[str, list[str]] = {}
         danger_list: list[str] = []
@@ -533,8 +535,12 @@ class AiTuiResumerApp:
             except ValueError as exc:
                 messagebox.showerror(f"Flag {tool.upper()} Ditolak", str(exc))
                 return {}, False
+            if auto_mode and tool == "agy" and "--dangerously-skip-permissions" not in toks:
+                toks.append("--dangerously-skip-permissions")
             parsed[tool] = toks
             for w in warns:
+                if auto_mode and tool == "agy" and w == "--dangerously-skip-permissions":
+                    continue
                 danger_list.append(f"[{tool.upper()}] {w}")
 
         if danger_list:
@@ -548,7 +554,7 @@ class AiTuiResumerApp:
                 return {}, False
         return parsed, True
 
-    def _launch(self, chats: list[core.ChatItem], label: str) -> None:
+    def _launch(self, chats: list[core.ChatItem], label: str, auto_mode: bool = False) -> None:
         if self.launching:
             return
         if not chats:
@@ -571,7 +577,7 @@ class AiTuiResumerApp:
             if not ok:
                 return
 
-        tool_extra_args, ok_args = self._validate_flags_for_chats(chats)
+        tool_extra_args, ok_args = self._validate_flags_for_chats(chats, auto_mode=auto_mode)
         if not ok_args:
             return
 
@@ -666,7 +672,7 @@ class AiTuiResumerApp:
         if not chosen:
             messagebox.showinfo("Auto Resume", f"Tidak ada chat untuk di-resume ({reason}).")
             return
-        self._launch(chosen, reason)
+        self._launch(chosen, reason, auto_mode=True)
 
     def save_snapshot(self) -> None:
         self.reload_data(quiet=True)
